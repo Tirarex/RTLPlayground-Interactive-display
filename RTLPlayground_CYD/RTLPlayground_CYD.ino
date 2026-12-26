@@ -1,5 +1,5 @@
 /*
-  RTLPlayground CYD monitor v17 - styled after the RTLPlayground web UI
+  RTLPlayground CYD monitor v18 - styled after the RTLPlayground web UI
   Board:  ESP32-2432S028 (CYD), 320x240 landscape
   Libs:   TFT_eSPI, XPT2046_Touchscreen. Fonts are in fonts.h
   Wiring: Switch TX -> CN1 IO27,  Switch RX <- CN1 IO22,  GND -> GND, 115200 8N1
@@ -19,7 +19,15 @@
                                   since the switch may be built without the
                                   UniFi agent.
   Only one query is in flight at a time (see pending), so the answers cannot be
-  confused with each other or with the asynchronous SFP hot-plug lines.
+  confused with each other or with the asynchronous SFP hot-plug lines. Commands
+  are sent only in a quiet UART gap, with one exception: while no stat table has
+  arrived for BLIND_MS the gap rule is dropped, because a switch that prints
+  continuously (boot log, hot-plug storm, another terminal on the same console)
+  would otherwise keep the monitor from ever asking again. After BLIND_CR_MS a
+  bare CR goes out first, which frees the console's line editor, and the parsing
+  context is reset. The "waiting" and "no data" screens show commands sent, bytes
+  received and bytes/s, which is what tells a silent switch apart from an answer
+  this parser does not recognise.
 
   Counter note (port_stats_print() in the firmware): the "stat" table prints
   TxGood, TxBad, RxGood, RxBad, but TxBad and RxBad are the LOW and the HIGH
@@ -72,6 +80,8 @@ static const uint32_t MAX_PPS = 15000000;      // above 10G line rate = counter 
 static const uint32_t SLOW_POLL_MS  = 6000;    // one info command per slot
 static const uint32_t PENDING_MS    = 1500;    // answer window for one command
 static const uint32_t INFO_FRESH_MS = 90000;   // trust info/UniFi answers this long
+static const uint32_t BLIND_MS      = 3000;    // no stat table this long -> escape mode
+static const uint32_t BLIND_CR_MS   = 10000;   // also drop the console's input line
 
 static const int MAX_PORTS = 9;
 static const int SAMPLES   = 60;
@@ -131,6 +141,9 @@ uint32_t lastPoll = 0, lastStat = 0, lastSample = 0, lastDraw = 0;
 uint32_t lastSfpPoll = 0, lastTempPoll = 0, lastSlowPoll = 0, lastSend = 0;
 bool sfpAwaitVendor = false;
 uint32_t lastTouch = 0, rxBytes = 0, lastRxAt = 0;
+uint32_t cmdsSent = 0;      // commands typed into the switch console
+uint32_t rxPerSec = 0, rxSecBase = 0, lastRateSec = 0;   // bytes/s, shown blind
+uint32_t lastCr = 0;        // last time a bare CR was sent to free the console
 Preferences settingsStore;
 uint8_t brightnessLevel = 4;   // 1..5, default 100%
 uint8_t timeoutLevel = 0;      // OFF by default
@@ -318,8 +331,22 @@ static void sendCmd(const char *cmd, Pending p) {
   pending = p;
   pendingAt = millis();
   lastSend = millis();
+  cmdsSent++;
   Sw.print(cmd);
   Sw.print("\r");
+}
+
+// Drops everything the console parsers are holding on to. After a switch reboot
+// or a run of binary boot output, a half-filled line buffer, an answer that is
+// still being waited for, or a pending SFP slot can keep the parsers from ever
+// locking onto the next real answer, and nothing else in the code clears them.
+static void resetConsoleState() {
+  lineLen = 0;
+  lineOverflow = false;
+  pending = PEND_NONE;
+  sentCmd[0] = 0;
+  sfpPendingPort = -1;
+  sfpAwaitVendor = false;
 }
 
 static bool infoFresh() { return infoAt && millis() - infoAt <= INFO_FRESH_MS; }
@@ -1560,17 +1587,29 @@ void waiting() {
     txt(v[i], 296, 73 + i * 34, F_MD, C_FG, RIGHT);
   }
   rrect(24, 158, 272, 1, 0, C_BD);
-  char b[40];
-  sprintf(b, "115200 8N1, bytes received: %lu", (unsigned long)rxBytes);
-  txt(b, 24, 208, F_SM, C_FG2);
+  // Three numbers tell the three failure modes apart: nothing sent means the
+  // monitor is stuck, sent but no bytes means the switch is silent, and bytes
+  // without a table means the answers are not in the form the parser expects.
+  char b[56];
+  snprintf(b, sizeof(b), "115200 8N1   sent %lu cmd   got %lu B",
+           (unsigned long)cmdsSent, (unsigned long)rxBytes);
+  txt(b, 24, 176, F_SM, C_FG2);
+  uint32_t age = lastRxAt ? (millis() - lastRxAt) / 1000 : 0;
+  snprintf(b, sizeof(b), "last byte %lus ago   rx %lu B/s",
+           (unsigned long)age, (unsigned long)rxPerSec);
+  txt(b, 24, 200, F_SM, C_FG2);
 }
 
 void lost() {
   card(mix(C_PANEL, C_BAD, 50));
-  char b[40];
-  sprintf(b, "Last answer %lu s ago", (unsigned long)((millis() - lastStat) / 1000));
-  txt("No data from switch", 160, 131, F_MD, C_FG, CENTER);
-  txt(b, 160, 154, F_SM, C_FG2, CENTER);
+  char b[56];
+  snprintf(b, sizeof(b), "Last answer %lu s ago", (unsigned long)((millis() - lastStat) / 1000));
+  txt("No data from switch", 160, 121, F_MD, C_FG, CENTER);
+  txt(b, 160, 144, F_SM, C_FG2, CENTER);
+  // The same three numbers as on the "waiting" screen, see waiting().
+  snprintf(b, sizeof(b), "sent %lu cmd   rx %lu B/s",
+           (unsigned long)cmdsSent, (unsigned long)rxPerSec);
+  txt(b, 160, 166, F_SM, C_FG2, CENTER);
 }
 
 void render() {
@@ -1722,19 +1761,39 @@ void loop() {
   // Send only in a quiet UART gap and never while an answer is still expected,
   // so the reply to one command can never be mixed with the output of another.
   if (pending != PEND_NONE && now - pendingAt > PENDING_MS) pending = PEND_NONE;
+
+  // The quiet-gap rule has one failure mode that cannot recover by itself: a
+  // switch that never stops printing (its boot log, a storm of hot-plug lines, a
+  // second terminal on the same console) keeps the gap from ever opening, so no
+  // command is ever sent and the display stays on "no data" until the monitor is
+  // restarted. Once no stat table has arrived for a while, keeping answers apart
+  // is worth less than asking at all, and after a longer while the console's line
+  // editor may also be holding a half-typed command - a bare CR cancels it, and
+  // the command itself follows in the next pass, never glued to that line.
+  uint32_t statAge = lastStat ? now - lastStat : now;
+  bool blind = statAge > BLIND_MS;
+  if (blind && statAge > BLIND_CR_MS && now - lastCr > 3000) {
+    lastCr = now;
+    lastSend = now;
+    Sw.print("\r");
+    resetConsoleState();
+  }
+
   bool waitingAnswer = pending != PEND_NONE;
   bool uartQuiet = (lastRxAt == 0 || now - lastRxAt >= 180) && now - lastSend >= 350;
+  bool canSend = waitingAnswer ? false : (blind ? now - lastSend >= 500 : uartQuiet);
 
   // "temp" reads RTL837X_TM_RESULT and prints "Chip temperature: x.y C".
-  if (online && !waitingAnswer && uartQuiet && now - lastTempPoll >= 10000) {
+  if (online && !blind && canSend && now - lastTempPoll >= 10000) {
     sendCmd("temp", PEND_NONE);
     lastTempPoll = now;
     lastPoll = now;
-  } else if (!waitingAnswer && now - lastPoll >= pollInterval && uartQuiet) {
+  } else if (canSend && now - lastPoll >= pollInterval) {
     int sfpPort = findPresentSfpPort();
     // Refresh EEPROM data on boot and every 10 seconds. The CLI command is
     // "sfp"; this also handles modules inserted before the monitor started.
-    if (sfpPort >= 0 && now - lastSfpPoll >= 10000) {
+    // While blind only "stat" matters, so the slower queries wait for it.
+    if (!blind && sfpPort >= 0 && now - lastSfpPoll >= 10000) {
       sfpPendingPort = sfpPort;
       sfpAwaitVendor = true;
       sendCmd("sfp", PEND_SFP);
@@ -1749,7 +1808,7 @@ void loop() {
   // slot. "unifi status" exists only in switch builds with the UniFi agent: the
   // Settings toggle decides whether to ask, and an "Unknown command" answer stops
   // that slot from then on.
-  if (online && !waitingAnswer && uartQuiet && now - lastSlowPoll >= SLOW_POLL_MS) {
+  if (online && !blind && canSend && now - lastSlowPoll >= SLOW_POLL_MS) {
     uint8_t idx = slowIdx;
     if (SLOW_PENDING[idx] == PEND_UNIFI &&
         (!unifiEnabled || (unifi.asked && !unifi.supported)))
@@ -1768,6 +1827,13 @@ void loop() {
   if (now - lastSample >= 1000) {
     if (portCount) sampleHistory();
     lastSample = now;
+  }
+  // Bytes per second, so the "waiting" screen can tell a silent switch apart
+  // from a switch that talks but is not understood.
+  if (now - lastRateSec >= 1000) {
+    rxPerSec = rxBytes - rxSecBase;
+    rxSecBase = rxBytes;
+    lastRateSec = now;
   }
 
   int x, y;

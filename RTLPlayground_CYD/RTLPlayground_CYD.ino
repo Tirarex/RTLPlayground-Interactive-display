@@ -255,12 +255,12 @@ uint16_t vlanSeenMask = 0;         // one answer may also list the CPU port
 // gives the name the operator typed for a port and what the link negotiated.
 // It works on one port at a time, so one slow slot per round walks the ports;
 // this data hardly changes.
-char portName[MAX_PORTS][25];
-uint8_t portRole[MAX_PORTS];       // 0 not answered, 1 master, 2 slave
-uint8_t portPause[MAX_PORTS];      // bit 7 answered, bit 0 TX, bit 1 RX
-int8_t portShowIdx = -1;           // port the current answer belongs to
-uint8_t showPort = 0;              // next port to ask about, 0-based
-bool portShowSupported = true;     // "port <n> show" exists in this firmware
+char portName[MAX_PORTS][32];    // PORT_NAME_SIZE in the switch
+uint8_t portRole[MAX_PORTS];     // 0 not answered, 1 master, 2 slave
+uint8_t portPause[MAX_PORTS];    // bit 7 answered, bit 0 TX, bit 1 RX
+int8_t portShowIdx = -1;         // port the current answer belongs to
+uint8_t showPort = 0;            // next port to ask about, 0-based
+bool portShowSupported = true;   // "port <n> show" exists in this firmware
 
 // The slow info commands are queried one per slot, in this order, so the whole
 // round takes 8 * SLOW_POLL_MS and only one answer is ever in flight. The last
@@ -393,7 +393,6 @@ static bool isSentEcho(const char *s) { return sentCmd[0] && !strcasecmp(s, sent
 
 static void sendCmd(const char *cmd, Pending p) {
   if (p == PEND_VLAN) vlanSeenMask = 0;    // one answer may list a port once
-  if (p == PEND_PORTSHOW) portShowIdx = -1;   // set by the "Logical Port:" line
   snprintf(sentCmd, sizeof(sentCmd), "%s", cmd);
   pending = p;
   pendingAt = millis();
@@ -871,21 +870,31 @@ bool parseInfoLine(char *s) {
   // display does not use, and while this answer is in flight no "stat" answer
   // can be on the wire, so the whole of it is consumed here.
   if (pendingIs(PEND_PORTSHOW)) {
-    if ((v = afterLabel(s, "Logical Port:"))) {
-      int n = atoi(v) - 1;
-      portShowIdx = (n >= 0 && n < MAX_PORTS) ? (int8_t)n : -1;
-      knownAnswer(PEND_PORTSHOW);   // the line proves the command exists
-      if (portShowIdx >= 0) {         // a port that is down prints no role
+    if (afterLabel(s, "Logical Port:")) {
+      // The number printed here is the switch's own logical port, which is not
+      // the front-panel number the command was given and not the one the "stat"
+      // table labels its rows with: "port 2 show" answers "Logical Port: 05".
+      // The machine's mapping is its own, so the answer is matched to the port
+      // that was asked about instead of to this number.
+      if (portShowIdx >= 0) {        // a port that is down prints no role
         portRole[portShowIdx] = 0;
         portPause[portShowIdx] = 0;
       }
+      knownAnswer(PEND_PORTSHOW);   // the line proves the command exists
       infoAt = millis(); dirty = true;
       return true;
     }
     if (portShowIdx >= 0) {
       int i = portShowIdx;
       if ((v = afterLabel(s, "Name:"))) {
-        copyClean(portName[i], sizeof(portName[i]), v, strlen(v));
+        // A name of "Port 4" is the default the controller gives every port, and
+        // that is already the label of the row, so only a name somebody chose is
+        // kept.
+        char nm[32], def[12];
+        copyClean(nm, sizeof(nm), v, strlen(v));
+        snprintf(def, sizeof(def), "Port %u", i + 1);
+        if (strcasecmp(nm, def)) snprintf(portName[i], sizeof(portName[i]), "%s", nm);
+        else portName[i][0] = 0;
         infoAt = millis(); dirty = true;
       } else if ((v = afterLabel(s, "Link role:"))) {
         portRole[i] = !strncasecmp(v, "master", 6) ? 1 : 2;
@@ -1341,18 +1350,22 @@ static void nameRow(int i, int x, int y, int maxW, bool labeled) {
 }
 
 // What the link negotiated: master or slave, and pause frames in which
-// direction. Both come from the same "port <n> show" answer as the name.
+// direction. Both come from the same "port <n> show" answer as the name. A port
+// that is down answers "Pause negotiated: none" and nothing else, which is not
+// worth a row: something is only said when a role was reported or pause frames
+// were negotiated.
 static void mediaRow(int x, int y, int i) {
+  uint8_t bits = portPause[i] & 3;
+  if (!portRole[i] && !bits) return;
   char b[40];
   b[0] = 0;
   if (portRole[i]) snprintf(b, sizeof(b), "%s", portRole[i] == 1 ? "master" : "slave");
-  if (portPause[i] & 0x80) {
-    uint8_t bits = portPause[i] & 3;
-    const char *p = bits == 3 ? "TX RX" : bits == 1 ? "TX" : bits == 2 ? "RX" : "none";
+  if (bits) {
+    const char *p = bits == 3 ? "TX RX" : bits == 1 ? "TX" : "RX";
     size_t used = strlen(b);
     snprintf(b + used, sizeof(b) - used, "%spause %s", used ? "  " : "", p);
   }
-  if (b[0]) txt(b, x, y, F_TINY, C_FG2);
+  txt(b, x, y, F_TINY, C_FG2);
 }
 
 void table() {
@@ -2176,6 +2189,10 @@ void loop() {
     if (SLOW_PENDING[idx] == PEND_PORTSHOW) {
       snprintf(show, sizeof(show), "port %u show", (unsigned)(showPort + 1));
       cmd = show;
+      // The answer belongs to the port that is being asked about. The switch
+      // numbers its ports differently on its own lines, so that number cannot
+      // be used to find out which port an answer is about.
+      portShowIdx = (int8_t)showPort;
     }
     // Nothing is remembered about whether the switch "has" a command: an answer
     // that proves it (see knownAnswer) and an "Unknown command" that disproves it

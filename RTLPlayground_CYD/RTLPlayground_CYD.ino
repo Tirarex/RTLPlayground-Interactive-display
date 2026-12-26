@@ -44,9 +44,11 @@
   has no source for them: how long the current link state of a port lasts, and
   how often that port went down since the monitor booted (flaps).
 
-  The switch uptime of "health" is also what reveals a reboot of the switch: the
-  seconds counter goes down, which is written to the journal as SWITCH REBOOT,
-  because otherwise a reboot would only show as counters that stop growing.
+  A reboot of the switch is written to the journal as SWITCH REBOOT. Two things
+  can reveal it: the boot banner the switch prints before its console exists, and
+  in a switch built with HEALTH, the uptime counter of "health" going down. The
+  banner is the one that works everywhere, because otherwise a reboot only shows
+  as counters that stop growing.
 
   The "sfp" answer also carries the module's own fault word (SFF-8472 A2:110):
   Rx loss of signal, Tx fault and Tx disabled. Those three explain an optical
@@ -398,8 +400,9 @@ static void sendCmd(const char *cmd, Pending p) {
   cmdsSent++;
 #if DEBUG_UART
   // Marks the answer that follows: without it the log is one long stream of
-  // tables and there is no way to tell which command produced which line.
-  Serial.print("> ");
+  // tables and there is no way to tell which command produced which line. The
+  // switch uses "> " as its own prompt, so the marker has to be something else.
+  Serial.print(">> ");
   Serial.println(cmd);
 #endif
   Sw.print(cmd);
@@ -979,6 +982,31 @@ void parseRow(char *s) {
   lastStat = now;
 }
 
+// The switch prints these two lines once, at the very start of main(), before
+// its console exists at all. Seeing one of them therefore means the switch has
+// just booted, which is the only reboot signal a firmware without the "health"
+// command gives: counters dropping to zero could also be somebody clearing them.
+// The banner is a run of lines, so the first one within a period is the event.
+static bool bootBannerLine(const char *s) {
+  return !strncmp(s, "Detecting CPU:", 14) ||
+         !strncmp(s, "Initializing Flash controller", 27);
+}
+
+static void noteSwitchBoot() {
+  static uint32_t lastBootAt = 0;
+  if (millis() - lastBootAt < 15000) return;
+  lastBootAt = millis();
+  addEvent(0, 5, 1);
+  // Everything the display holds about this switch belongs to the previous boot:
+  // an answer that is still expected will never arrive, and the uptime of the old
+  // boot must not be shown as the current one.
+  resetConsoleState();
+  health.up = 0;
+  health.stackSeen = false;
+  online = false;
+  dirty = true;
+}
+
 void pollUart() {
   // Bound work per call so a continuous/noisy UART stream cannot starve
   // touch handling, rendering, or the ESP32 task watchdog.
@@ -996,9 +1024,12 @@ void pollUart() {
 #endif
         char *s = line;
         while (*s == ' ' || *s == '\t') s++;
+        // The boot banner belongs to no answer, so it is checked before the
+        // parsers get to claim the line.
+        if (bootBannerLine(s)) noteSwitchBoot();
         // The labelled info/UniFi answers are consumed first; SFP hot-plug
         // and EEPROM lines come next; parseRow() only accepts port counter rows.
-        if (!parseInfoLine(s)) {
+        else if (!parseInfoLine(s)) {
           parseTemperatureLine(s);
           parseSfpLine(s);
           parseRow(s);

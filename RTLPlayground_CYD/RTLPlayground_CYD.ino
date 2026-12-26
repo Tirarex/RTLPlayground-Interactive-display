@@ -1,5 +1,5 @@
 /*
-  RTLPlayground CYD monitor v18 - styled after the RTLPlayground web UI
+  RTLPlayground CYD monitor v19 - styled after the RTLPlayground web UI
   Board:  ESP32-2432S028 (CYD), 320x240 landscape
   Libs:   TFT_eSPI, XPT2046_Touchscreen. Fonts are in fonts.h
   Wiring: Switch TX -> CN1 IO27,  Switch RX <- CN1 IO22,  GND -> GND, 115200 8N1
@@ -14,10 +14,13 @@
     sfp           every 10 s    SFP EEPROM identity and DDM/DDOM readings
     hostname/ip/mac/version/    slow round-robin, one command per SLOW_POLL_MS,
     unifi status/                 which fills the Info page, the UNIFI row of
-    vlan show                       Home and the VLAN row of a port card.
-                                  "unifi status" is optional (Settings toggle),
-                                  since the switch may be built without the
-                                  UniFi agent.
+    vlan show/health/             Home and the VLAN row of a port card.
+    port <n> show                  "health" (switch uptime, CPU load, stack
+                                   headroom), "unifi status" and "port <n> show"
+                                   depend on build options of the switch: an
+                                   "Unknown command" answer drops that slot, and
+                                   "unifi status" can also be turned off in
+                                   Settings.
   Only one query is in flight at a time (see pending), so the answers cannot be
   confused with each other or with the asynchronous SFP hot-plug lines. Commands
   are sent only in a quiet UART gap, with one exception: while no stat table has
@@ -40,6 +43,10 @@
   Two numbers are measured by the monitor, not by the switch, because the CLI
   has no source for them: how long the current link state of a port lasts, and
   how often that port went down since the monitor booted (flaps).
+
+  The switch uptime of "health" is also what reveals a reboot of the switch: the
+  seconds counter goes down, which is written to the journal as SWITCH REBOOT,
+  because otherwise a reboot would only show as counters that stop growing.
 
   The "sfp" answer also carries the module's own fault word (SFF-8472 A2:110):
   Rx loss of signal, Tx fault and Tx disabled. Those three explain an optical
@@ -160,7 +167,8 @@ Page page = PAGE_HOME;
 struct Event {
   uint32_t at;
   uint8_t port;
-  uint8_t kind;       // 1 link, 2 speed, 3 errors, 4 SFP module / optical signal
+  uint8_t kind;       // 1 link, 2 speed, 3 errors, 4 SFP module / optical signal,
+                      // 5 the switch itself (reboot), which has no port
   uint32_t value;     // kind 1: 1 up, 0 down; kind 4: 1 inserted, 0 removed,
                       //         2 loss of signal, 3 signal restored
 };
@@ -188,7 +196,8 @@ uint32_t infoAt = 0;                         // when the last info answer was ac
 // One query is in flight at a time, otherwise the answers cannot be told apart
 // from the stat table or from the asynchronous SFP hot-plug lines.
 enum Pending : uint8_t { PEND_NONE, PEND_SFP, PEND_HOSTNAME, PEND_IP, PEND_MAC,
-                         PEND_VERSION, PEND_UNIFI, PEND_VLAN };
+                         PEND_VERSION, PEND_UNIFI, PEND_VLAN, PEND_HEALTH,
+                         PEND_PORTSHOW };
 Pending pending = PEND_NONE;
 uint32_t pendingAt = 0;
 char sentCmd[24];                            // the console echoes typed chars, skip that echo
@@ -201,6 +210,27 @@ struct UniFi {
 };
 UniFi unifi;
 
+// What the switch says about itself in "health" - a build option of the switch
+// firmware (HEALTH), so the answer may be "Unknown command". All numbers of this
+// answer are printed in hexadecimal by print_byte()/print_short()/print_long(),
+// except the two CPU percentages, which are decimal.
+//
+//   up 00003a2f ticks 0x00001234 loops 0x000004b2 rx 0x0000
+//   link max 04 slow 0x0000        one line per phase of the main loop
+//   cpu busy 12% max 34%
+//   sp 9c untouched 5a             bytes of painted stack never used
+//   httpd left 0x0000 entry 00 stp 01 mvlan 0x0001
+enum { PH_LINK, PH_SFP, PH_RX, PH_TX, PH_STP, PH_CMD, PH_LLDP, PH_N };
+struct Health {
+  bool asked, supported;
+  bool stackSeen;                 // "untouched" really was reported
+  uint32_t up;                    // seconds since the switch booted
+  uint8_t busy, busyMax;          // CPU load of the switch, %
+  uint16_t untouched;             // stack headroom, bytes
+  uint16_t phSlow[PH_N];          // times a phase ran past its slot
+};
+Health health;
+
 // Per-port VLAN membership from "vlan show", which prints
 //   Port<TAB>PVID<TAB>Type<TAB>Filtering
 // Type is the frame type the port accepts for untagged/tagged traffic.
@@ -210,14 +240,40 @@ uint8_t portVlanType[MAX_PORTS];
 bool portVlanFilter[MAX_PORTS], portVlanKnown[MAX_PORTS];
 uint16_t vlanSeenMask = 0;         // one answer may also list the CPU port
 
+// Port configuration from "port <n> show", which is the only CLI command that
+// gives the name the operator typed for a port and what the link negotiated.
+// It works on one port at a time, so one slow slot per round walks the ports;
+// this data hardly changes.
+char portName[MAX_PORTS][25];
+uint8_t portRole[MAX_PORTS];       // 0 not answered, 1 master, 2 slave
+uint8_t portPause[MAX_PORTS];      // bit 7 answered, bit 0 TX, bit 1 RX
+int8_t portShowIdx = -1;           // port the current answer belongs to
+uint8_t showPort = 0;              // next port to ask about, 0-based
+bool portShowSupported = true;     // "port <n> show" exists in this firmware
+
 // The slow info commands are queried one per slot, in this order, so the whole
-// round takes 6 * SLOW_POLL_MS and only one answer is ever in flight.
+// round takes 8 * SLOW_POLL_MS and only one answer is ever in flight. The last
+// slot is "port <n> show" for one port per round; its command is built in loop().
 static const char *SLOW_CMDS[] = { "hostname", "ip", "mac", "version",
-                                   "unifi status", "vlan show" };
+                                   "unifi status", "vlan show", "health",
+                                   "port show" };
 static const Pending SLOW_PENDING[] = { PEND_HOSTNAME, PEND_IP, PEND_MAC, PEND_VERSION,
-                                        PEND_UNIFI, PEND_VLAN };
+                                        PEND_UNIFI, PEND_VLAN, PEND_HEALTH,
+                                        PEND_PORTSHOW };
 static const uint8_t SLOW_N = sizeof(SLOW_CMDS) / sizeof(SLOW_CMDS[0]);
 uint8_t slowIdx = 0;
+
+// A slot the switch firmware cannot answer is skipped rather than asked again:
+// "unifi status" needs the UniFi agent and "health" needs the HEALTH build
+// option, and both answer "Unknown command" without them.
+static bool slowSkip(uint8_t idx) {
+  if (SLOW_PENDING[idx] == PEND_UNIFI)
+    return !unifiEnabled || (unifi.asked && !unifi.supported);
+  if (SLOW_PENDING[idx] == PEND_HEALTH) return health.asked && !health.supported;
+  // Nothing to ask about until the switch has reported its ports.
+  if (SLOW_PENDING[idx] == PEND_PORTSHOW) return portCount == 0 || !portShowSupported;
+  return false;
+}
 
 // The firmware prints the single per-port ERR_PKTS counter as two words: the
 // low word under "TxBad" and the high word under "RxBad" (see file header), so
@@ -327,6 +383,7 @@ static bool isSentEcho(const char *s) { return sentCmd[0] && !strcasecmp(s, sent
 
 static void sendCmd(const char *cmd, Pending p) {
   if (p == PEND_VLAN) vlanSeenMask = 0;    // one answer may list a port once
+  if (p == PEND_PORTSHOW) portShowIdx = -1;   // set by the "Logical Port:" line
   snprintf(sentCmd, sizeof(sentCmd), "%s", cmd);
   pending = p;
   pendingAt = millis();
@@ -637,6 +694,13 @@ bool parseInfoLine(char *s) {
       unifi.supported = false;
       infoAt = millis();
     }
+    if (pending == PEND_HEALTH) {
+      health.asked = true;
+      health.supported = false;
+      infoAt = millis();
+      dirty = true;
+    }
+    if (pending == PEND_PORTSHOW) portShowSupported = false;
     pending = PEND_NONE;
     return true;
   }
@@ -711,6 +775,85 @@ bool parseInfoLine(char *s) {
     // answer, so consume them - except the port table and the asynchronous
     // SFP hot-plug notices, which have their own parsers.
     if (s[0] != '<' && !(isDigit((unsigned char)s[0]) && strstr(s, "0x"))) return true;
+  }
+
+  // "health" is the switch talking about itself: how long it has been up, how
+  // busy its CPU is, and how much of its (very small) stack was never touched -
+  // the last one is what tells an impending crash apart from a healthy box.
+  // Every number of this answer is hexadecimal except the two CPU percentages.
+  // A reboot is recognised by the uptime counter going down, which is worth a
+  // journal entry: without it a reboot only shows as counters that stop growing.
+  if (pendingIs(PEND_HEALTH)) {
+    bool known = false;
+    if (!strncmp(s, "up ", 3)) {
+      uint32_t up = (uint32_t)strtoul(s + 3, nullptr, 16);
+      if (health.up && up < health.up) addEvent(0, 5, 1);
+      health.up = up;
+      known = true;
+    } else if ((v = afterLabel(s, "cpu busy"))) {
+      health.busy = (uint8_t)strtoul(v, nullptr, 10);
+      const char *mx = strstr(v, "max");
+      if (mx) health.busyMax = (uint8_t)strtoul(mx + 3, nullptr, 10);
+      known = true;
+    } else if ((v = afterLabel(s, "untouched"))) {
+      health.untouched = (uint16_t)strtoul(v, nullptr, 16);
+      health.stackSeen = true;
+      known = true;
+    } else {
+      // One line per phase of the switch main loop: "<name> max <hex> slow <hex>",
+      // where max is the longest duration in ticks of 5 ms and slow counts the
+      // passes that ran past their slot, that is the main loop falling behind.
+      static const char *PH_NAMES[] = { "link", "sfp", "rx", "tx", "stp", "cmd", "lldp" };
+      for (int k = 0; k < PH_N; k++) {
+        size_t l = strlen(PH_NAMES[k]);
+        if (strncmp(s, PH_NAMES[k], l) || (s[l] != ' ' && s[l] != '\t')) continue;
+        const char *sl = afterLabel(s, "slow");
+        if (sl) health.phSlow[k] = (uint16_t)strtoul(sl, nullptr, 16);
+        known = true;
+        break;
+      }
+    }
+    if (known) {
+      health.supported = true;      // the line proves the command exists
+      infoAt = millis(); dirty = true;
+      return true;
+    }
+    // The rest of the answer (ticks, loops, the TCP slots, httpd) belongs to this
+    // slot as well, so consume it instead of letting another parser guess.
+    if (s[0] != '<' && !(isDigit((unsigned char)s[0]) && strstr(s, "0x"))) return true;
+    return false;
+  }
+
+  // "port <n> show" answers about a single port: the name the operator gave it,
+  // and what the link negotiated. Everything else it prints is PHY detail this
+  // display does not use, and while this answer is in flight no "stat" answer
+  // can be on the wire, so the whole of it is consumed here.
+  if (pendingIs(PEND_PORTSHOW)) {
+    if ((v = afterLabel(s, "Logical Port:"))) {
+      int n = atoi(v) - 1;
+      portShowIdx = (n >= 0 && n < MAX_PORTS) ? (int8_t)n : -1;
+      if (portShowIdx >= 0) {         // a port that is down prints no role
+        portRole[portShowIdx] = 0;
+        portPause[portShowIdx] = 0;
+      }
+      infoAt = millis(); dirty = true;
+      return true;
+    }
+    if (portShowIdx >= 0) {
+      int i = portShowIdx;
+      if ((v = afterLabel(s, "Name:"))) {
+        copyClean(portName[i], sizeof(portName[i]), v, strlen(v));
+        infoAt = millis(); dirty = true;
+      } else if ((v = afterLabel(s, "Link role:"))) {
+        portRole[i] = !strncasecmp(v, "master", 6) ? 1 : 2;
+        infoAt = millis(); dirty = true;
+      } else if ((v = afterLabel(s, "Pause negotiated:"))) {
+        portPause[i] = 0x80 | (strstr(v, "TX") ? 1 : 0) | (strstr(v, "RX") ? 2 : 0);
+        infoAt = millis(); dirty = true;
+      }
+    }
+    if (s[0] != '<') return true;
+    return false;
   }
 
   if (pendingIs(PEND_VERSION) && (afterLabel(s, "Compiler:") ||
@@ -1116,6 +1259,31 @@ void strip() {
 // ---------- card ----------
 void card(uint16_t border) { (void)border; }
 
+// Port name from "port <n> show", drawn only when the switch says the port has
+// one. The port tiles are 32 px wide, far too little for a name, so it appears
+// in the list of links and in the port cards instead.
+static void nameRow(int i, int x, int y, int maxW, bool labeled) {
+  if (!portName[i][0]) return;
+  char b[40];
+  snprintf(b, sizeof(b), labeled ? "NAME  %s" : "%s", portName[i]);
+  txtFit(b, x, y, F_TINY, C_FG, LEFT, maxW);
+}
+
+// What the link negotiated: master or slave, and pause frames in which
+// direction. Both come from the same "port <n> show" answer as the name.
+static void mediaRow(int x, int y, int i) {
+  char b[40];
+  b[0] = 0;
+  if (portRole[i]) snprintf(b, sizeof(b), "%s", portRole[i] == 1 ? "master" : "slave");
+  if (portPause[i] & 0x80) {
+    uint8_t bits = portPause[i] & 3;
+    const char *p = bits == 3 ? "TX RX" : bits == 1 ? "TX" : bits == 2 ? "RX" : "none";
+    size_t used = strlen(b);
+    snprintf(b + used, sizeof(b) - used, "%spause %s", used ? "  " : "", p);
+  }
+  if (b[0]) txt(b, x, y, F_TINY, C_FG2);
+}
+
 void table() {
   card(C_BD);
   int list[MAX_PORTS], n = linked(list);
@@ -1131,6 +1299,7 @@ void table() {
     char b[16];
     sprintf(b, "Port %d", list[r] + 1);
     txt(b, 20, m, F_SM, C_FG);
+    nameRow(list[r], 92, m, 98, false);
     fmtNum(p.txPps, b); txt(b, 200, m, F_MD, C_FG, RIGHT);
     fmtNum(p.rxPps, b); txt(b, 300, m, F_MD, C_FG, RIGHT);
   }
@@ -1217,6 +1386,7 @@ void portInfoRow(int i, Port &p) {
 void portView(int i) {
   Port &p = port[i];
   card(C_BD);
+  nameRow(i, 20, 66, 150, true);
   rate_(20, "TX pps", p.link ? p.txPps : 0, C_CY);
   rate_(120, "RX pps", p.link ? p.rxPps : 0, C_AC);
   char a[24];
@@ -1230,7 +1400,10 @@ void portView(int i) {
 
   uint64_t bad = errTotal(p);
   fmtNum64(bad, a);
-  pair(20, "Errors", a, bad ? C_BAD : C_FG);
+  int errEnd = pair(20, "Errors", a, bad ? C_BAD : C_FG) - 14;
+  // Master/slave and pause frames go behind the error count: same kind of
+  // information, and both only mean anything for a copper link that is up.
+  mediaRow(errEnd + 14, 185, i);
   portInfoRow(i, p);
 }
 
@@ -1307,6 +1480,9 @@ void eventLine(int y, const Event &e) {
     kind = e.value == 1 ? "SFP INSERTED" : e.value == 0 ? "SFP REMOVED" :
            e.value == 2 ? "SFP SIGNAL LOST" : "SFP SIGNAL OK";
     c = e.value == 2 ? C_BAD : C_S2G5;
+  } else if (e.kind == 5) {
+    kind = "SWITCH REBOOT";        // the switch uptime counter went down
+    c = C_AC;
   }
   uint32_t sec = (millis() - e.at) / 1000;
   if (sec < 60) sprintf(b, "%lus ago", (unsigned long)sec);
@@ -1314,7 +1490,8 @@ void eventLine(int y, const Event &e) {
   else sprintf(b, "%luh ago", (unsigned long)(sec / 3600));
 
   char portLabel[12];
-  sprintf(portLabel, "P%u", e.port);
+  if (e.kind == 5) snprintf(portLabel, sizeof(portLabel), "SYS");  // not about one port
+  else sprintf(portLabel, "P%u", e.port);
   txt(portLabel, 20, y, F_SM, C_FG2);
   txt(kind, 54, y, F_SM, c);
   if (e.kind == 1) sprintf(v, "%s", e.value ? "UP" : "DOWN");
@@ -1352,13 +1529,65 @@ void sysField(int x, int y, const char *label, const char *value,
   txtFit(value, x, y + 10, F_TINY, ink, LEFT, maxW);
 }
 
-// The switch console prints no uptime, so the Info page shows the monitor's own.
+// How long this monitor has been running; the switch uptime is a separate row
+// and comes from the switch itself.
 static void monitorUptime(char *b, size_t n) {
   uint32_t s = millis() / 1000;
   if (s >= 86400)
     snprintf(b, n, "%ud %02uh %02um", s / 86400, (s / 3600) % 24, (s / 60) % 60);
   else
     snprintf(b, n, "%02uh %02um", (s / 3600) % 24, (s / 60) % 60);
+}
+
+// ---------- the switch's own report, from "health" ----------
+// "no CLI" is used for all three when the switch answers "Unknown command", so
+// the difference between "this firmware has no health command" and "no answer
+// yet" stays visible.
+static const char *healthVal(const char *plain) {
+  static char b[40];
+  if (health.asked && !health.supported) snprintf(b, sizeof(b), "no CLI");
+  else if (!infoFresh()) snprintf(b, sizeof(b), "--");
+  else snprintf(b, sizeof(b), "%s", plain);
+  return b;
+}
+
+static void switchUptime(char *b, size_t n) {
+  uint32_t s = health.up;
+  if (s >= 86400)      snprintf(b, n, "%ud %02uh %02um", s / 86400, (s / 3600) % 24, (s / 60) % 60);
+  else if (s >= 3600)  snprintf(b, n, "%uh %02um", (s / 3600) % 24, (s / 60) % 60);
+  else                 snprintf(b, n, "%um %02us", s / 60, s % 60);
+}
+
+// The two names of the main-loop phases are the switch's own; the monitor only
+// picks the one that runs past its slot most often, because a single total would
+// hide whether it is the SFP polling or STP that is too slow.
+static const char *PH_NAME[] = { "link", "sfp", "rx", "tx", "stp", "cmd", "lldp" };
+static void switchLoad(char *b, size_t n) {
+  snprintf(b, n, "busy %u%%  max %u%%", health.busy, health.busyMax);
+}
+
+static void switchStack(char *b, size_t n) {
+  if (!health.stackSeen) { snprintf(b, n, "not reported"); return; }
+  uint8_t w = 0;
+  for (int k = 1; k < PH_N; k++) if (health.phSlow[k] > health.phSlow[w]) w = k;
+  if (!health.phSlow[w]) snprintf(b, n, "free %u B", health.untouched);
+  else snprintf(b, n, "free %u B  late %s %u",
+                health.untouched, PH_NAME[w], health.phSlow[w]);
+}
+
+// The switch has no thresholds of its own, so these are the monitor's: over about
+// 60% the control plane of the switch starts reacting slowly, and the firmware
+// only paints 134 bytes of IDATA to measure the stack, so a few dozen bytes of
+// headroom there is the difference between a reboot and a hang.
+static uint16_t healthInk(uint32_t v, uint32_t warn, uint32_t bad) {
+  if (health.asked && !health.supported || !infoFresh()) return C_FG2;
+  return v > bad ? C_BAD : v > warn ? C_AC : C_FG;
+}
+
+static uint16_t stackInk() {
+  if (health.asked && !health.supported || !infoFresh() || !health.stackSeen)
+    return C_FG2;
+  return health.untouched < 32 ? C_BAD : health.untouched < 64 ? C_AC : C_FG;
 }
 
 void homeView() {
@@ -1427,9 +1656,10 @@ void homeView() {
   }
 }
 
-void firmwareMarquee(int x, int y, const char *version, const char *built) {
-  char full[96];
-  snprintf(full, sizeof(full), "%s   BUILT %s", version, built);
+void firmwareMarquee(int x, int y, const char *version, const char *built,
+                     const char *machine) {
+  char full[128];
+  snprintf(full, sizeof(full), "%s   BUILT %s   %s", version, built, machine);
   const int window = 27;
   int len = strlen(full);
   if (len <= window) {
@@ -1445,34 +1675,44 @@ void firmwareMarquee(int x, int y, const char *version, const char *built) {
 }
 
 void infoView() {
-  rrect(160, 70, 1, 132, 0, C_BD);
+  rrect(160, 70, 1, 130, 0, C_BD);
 
   // Everything here comes from the CLI; stale values are drawn in grey.
   uint16_t ink = infoFresh() ? C_FG : C_FG2;
 
+  // The machine name went into the scrolling firmware line: it never changes,
+  // and the space was needed for the switch's own report.
   txt("DEVICE", 16, 70, F_TINY, C_AC);
   sysField(16, 86, "HOSTNAME", systemHostname, 138, ink);
-  sysField(16, 111, "IP ADDRESS", systemIp, 138, ink);
-  sysField(16, 136, "MAC", systemMac, 138, ink);
-  sysField(16, 161, "MACHINE", systemHardware, 138, ink);
-  char up[20];
-  monitorUptime(up, sizeof(up));
-  sysField(16, 186, "MONITOR UP", up, 138);
+  sysField(16, 107, "IP ADDRESS", systemIp, 138, ink);
+  sysField(16, 128, "MAC", systemMac, 138, ink);
+
+  char hv[40];
+  if (health.up) switchUptime(hv, sizeof(hv)); else snprintf(hv, sizeof(hv), "--");
+  sysField(16, 149, "SWITCH UP", healthVal(hv), 138, ink);
+  switchLoad(hv, sizeof(hv));
+  sysField(16, 170, "SWITCH CPU", healthVal(hv), 138, healthInk(health.busy, 60, 85));
+  switchStack(hv, sizeof(hv));
+  sysField(16, 191, "SWITCH STACK", healthVal(hv), 138, stackInk());
 
   txt("FIRMWARE", 176, 70, F_TINY, C_AC);
-  txt("VERSION / BUILD", 176, 86, F_TINY, C_FG2);
-  firmwareMarquee(176, 99, systemVersion, systemBuilt);
+  txt("VERSION / BUILD / HW", 176, 86, F_TINY, C_FG2);
+  firmwareMarquee(176, 99, systemVersion, systemBuilt, systemHardware);
   // The UniFi rows only mean something when the switch is asked about its agent.
   uint16_t uInk = (unifiEnabled && infoFresh()) ? C_FG : C_FG2;
-  sysField(176, 121, "UNIFI AGENT", unifiLabel(), 130, uInk);
-  sysField(176, 146, "CONTROLLER", unifi.ctrl[0] ? unifi.ctrl : "--", 130, uInk);
+  sysField(176, 120, "UNIFI AGENT", unifiLabel(), 130, uInk);
+  sysField(176, 141, "CONTROLLER", unifi.ctrl[0] ? unifi.ctrl : "--", 130, uInk);
 
   char inf[40];
   snprintf(inf, sizeof(inf), "%s  informs %s",
            unifi.uplink[0] ? unifi.uplink : "--",
            unifi.informs[0] ? unifi.informs : "--");
-  sysField(176, 171, "UPLINK / INFORMS",
+  sysField(176, 162, "UPLINK / INFORMS",
            (unifiEnabled && infoFresh()) ? inf : "--", 130, uInk);
+
+  char up[20];
+  monitorUptime(up, sizeof(up));
+  sysField(176, 183, "MONITOR UP", up, 130);
 }
 
 // A settings row with its "< value >" stepper.
@@ -1532,7 +1772,7 @@ void sfpView(int i) {
   int errEnd = pair(20, "Errors", a, bad ? C_BAD : C_FG) - 14;
   rrect(errEnd + 10, 172, 1, 24, 0, C_BD);
 
-  char mod[72];
+  char mod[96];
   uint16_t ink = C_FG2;
   if (p.sfp && !p.noSfp && m.valid) {
     snprintf(mod, sizeof(mod), "%s  %s  REV %s",
@@ -1562,6 +1802,15 @@ void sfpView(int i) {
       snprintf(mod, sizeof(mod), "%s", full);
       ink = C_BAD;
     }
+  }
+
+  // The name the operator gave this port goes in front of the module identity.
+  // The line scrolls inside the space right of the divider, so the extra word
+  // costs nothing, and the module stays where it was.
+  if (portName[i][0]) {
+    char full[128];
+    snprintf(full, sizeof(full), "%s |  %s", portName[i], mod);
+    snprintf(mod, sizeof(mod), "%s", full);
   }
 
   // The identity scrolls inside the space right of the divider.
@@ -1810,11 +2059,20 @@ void loop() {
   // that slot from then on.
   if (online && !blind && canSend && now - lastSlowPoll >= SLOW_POLL_MS) {
     uint8_t idx = slowIdx;
-    if (SLOW_PENDING[idx] == PEND_UNIFI &&
-        (!unifiEnabled || (unifi.asked && !unifi.supported)))
-      idx = (idx + 1) % SLOW_N;
+    if (slowSkip(idx)) idx = (idx + 1) % SLOW_N;
+    // The last slot asks about one port, so its command is built here; the port
+    // rotates, and a full sweep of names takes portCount rounds.
+    const char *cmd = SLOW_CMDS[idx];
+    char show[16];
+    if (SLOW_PENDING[idx] == PEND_PORTSHOW) {
+      snprintf(show, sizeof(show), "port %u show", (unsigned)(showPort + 1));
+      cmd = show;
+    }
     if (SLOW_PENDING[idx] == PEND_UNIFI) unifi.asked = true;
-    sendCmd(SLOW_CMDS[idx], SLOW_PENDING[idx]);
+    if (SLOW_PENDING[idx] == PEND_HEALTH) health.asked = true;
+    sendCmd(cmd, SLOW_PENDING[idx]);
+    if (SLOW_PENDING[idx] == PEND_PORTSHOW && portCount)
+      showPort = (showPort + 1) % portCount;
     slowIdx = (idx + 1) % SLOW_N;
     lastSlowPoll = now;
     lastPoll = now;

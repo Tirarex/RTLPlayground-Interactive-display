@@ -77,6 +77,12 @@
 #define SWITCH_BAUD   115200
 #define BACKLIGHT_PIN 21
 #define DEBUG_UART 1          // 1 = echo switch lines to USB serial
+#define DEBUG_BRIDGE 0        // 1 = forward keys typed in the Serial Monitor to
+                              // the switch console. Only for reading the output
+                              // of a command this display does not ask about:
+                              // the monitor itself is read-only, and a bridge
+                              // build lets anything be typed into the switch, so
+                              // it must never be the build that runs on the wall.
 
 static const uint32_t POLL_MS      = 1500;
 static const uint32_t OFFLINE_MS   = 10000;
@@ -390,6 +396,12 @@ static void sendCmd(const char *cmd, Pending p) {
   pendingAt = millis();
   lastSend = millis();
   cmdsSent++;
+#if DEBUG_UART
+  // Marks the answer that follows: without it the log is one long stream of
+  // tables and there is no way to tell which command produced which line.
+  Serial.print("> ");
+  Serial.println(cmd);
+#endif
   Sw.print(cmd);
   Sw.print("\r");
 }
@@ -2003,6 +2015,10 @@ void setup() {
   Serial.begin(115200);
   Sw.setRxBufferSize(2048);          // a full stat table must not overflow while drawing
   Sw.begin(SWITCH_BAUD, SERIAL_8N1, SWITCH_RX_PIN, SWITCH_TX_PIN);
+#if DEBUG_BRIDGE
+  Serial.println(F("bridge: keys typed here go to the switch console, its output"
+                   " comes back as printed. No polling, no drawing."));
+#endif
 
   touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
   touch.begin(touchSPI);
@@ -2028,6 +2044,20 @@ void setup() {
 }
 
 void loop() {
+#if DEBUG_BRIDGE
+  // Debug only, and off in the build that runs on the wall: the monitor stops
+  // polling and becomes a wire between the USB port and the switch console, so a
+  // command can be typed in the Serial Monitor and its answer read exactly as the
+  // switch prints it. The display freezes and the counters stop updating, since
+  // nothing is parsed while the bridge is open.
+  while (Serial.available()) {
+    int c = Serial.read();
+    Sw.write(c == '\n' ? '\r' : (uint8_t)c);   // the console wants CR, the IDE sends LF
+  }
+  while (Sw.available()) Serial.write((uint8_t)Sw.read());
+  return;
+#endif
+
   pollUart();
   uint32_t now = millis();
 

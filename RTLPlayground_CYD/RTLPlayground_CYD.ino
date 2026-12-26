@@ -20,7 +20,8 @@
                                    depend on build options of the switch: two
                                    "Unknown command" answers in a row drop that
                                    slot, and "unifi status" can also be turned
-                                   off in Settings.
+                                   off in Settings. A row whose command the
+                                   switch does not have is not drawn at all.
   Only one query is in flight at a time (see pending), so the answers cannot be
   confused with each other or with the asynchronous SFP hot-plug lines. Commands
   are sent only in a quiet UART gap, with one exception: while no stat table has
@@ -1757,16 +1758,28 @@ void infoView() {
   sysField(16, 107, "IP ADDRESS", systemIp, 138, ink);
   sysField(16, 128, "MAC", systemMac, 138, ink);
 
-  // "no CLI" means this switch build has no health command (the HEALTH option of
-  // the firmware), which is not the same as "--": no answer is expected at all.
-  char hv[40];
-  if (health.up) switchUptime(hv, sizeof(hv)); else snprintf(hv, sizeof(hv), "--");
-  uint16_t hInk = health.supported ? ink : C_FG2;
-  sysField(16, 149, "SWITCH UP", healthVal(hv), 138, hInk);
-  switchLoad(hv, sizeof(hv));
-  sysField(16, 170, "SWITCH CPU", healthVal(hv), 138, healthInk(health.busy, 60, 85));
-  switchStack(hv, sizeof(hv));
-  sysField(16, 191, "SWITCH STACK", healthVal(hv), 138, stackInk());
+  // The three rows of the switch's own report exist only in a switch built with
+  // the HEALTH build option. Where that command is missing the rows are not drawn
+  // at all - a column of "no CLI" says the same thing three times - and the space
+  // goes to two numbers every switch reports: the ASIC temperature and how long
+  // this monitor has been watching.
+  bool monitorUpHere = false;
+  if (health.supported) {
+    char hv[40];
+    if (health.up) switchUptime(hv, sizeof(hv)); else snprintf(hv, sizeof(hv), "--");
+    sysField(16, 149, "SWITCH UP", healthVal(hv), 138, ink);
+    switchLoad(hv, sizeof(hv));
+    sysField(16, 170, "SWITCH CPU", healthVal(hv), 138, healthInk(health.busy, 60, 85));
+    switchStack(hv, sizeof(hv));
+    sysField(16, 191, "SWITCH STACK", healthVal(hv), 138, stackInk());
+  } else {
+    char up[20];
+    monitorUptime(up, sizeof(up));
+    sysField(16, 149, "ASIC TEMP", systemTemp, 138,
+             strcmp(systemTemp, "--") ? C_FG : C_FG2);
+    sysField(16, 170, "MONITOR UP", up, 138);
+    monitorUpHere = true;
+  }
 
   txt("FIRMWARE", 176, 70, F_TINY, C_AC);
   txt("VERSION / BUILD / HW", 176, 86, F_TINY, C_FG2);
@@ -1783,9 +1796,14 @@ void infoView() {
   sysField(176, 162, "UPLINK / INFORMS",
            (unifiEnabled && infoFresh()) ? inf : "--", 130, uInk);
 
-  char up[20];
-  monitorUptime(up, sizeof(up));
-  sysField(176, 183, "MONITOR UP", up, 130);
+  // MONITOR UP is a number of the monitor itself, so it goes wherever there is
+  // room: under the switch's own report when there is one, in the device column
+  // when the switch has nothing to report.
+  if (!monitorUpHere) {
+    char up[20];
+    monitorUptime(up, sizeof(up));
+    sysField(176, 183, "MONITOR UP", up, 130);
+  }
 }
 
 // A settings row with its "< value >" stepper.

@@ -17,10 +17,10 @@
     vlan show/health/             Home and the VLAN row of a port card.
     port <n> show                  "health" (switch uptime, CPU load, stack
                                    headroom), "unifi status" and "port <n> show"
-                                   depend on build options of the switch: an
-                                   "Unknown command" answer drops that slot, and
-                                   "unifi status" can also be turned off in
-                                   Settings.
+                                   depend on build options of the switch: two
+                                   "Unknown command" answers in a row drop that
+                                   slot, and "unifi status" can also be turned
+                                   off in Settings.
   Only one query is in flight at a time (see pending), so the answers cannot be
   confused with each other or with the asynchronous SFP hot-plug lines. Commands
   are sent only in a quiet UART gap, with one exception: while no stat table has
@@ -204,11 +204,13 @@ char sentCmd[24];                            // the console echoes typed chars, 
 
 // UniFi agent state, from "unifi status" (goodtop-unifi fork). The agent is a
 // build option of the switch firmware, so querying it can be turned off.
+// "supported" only goes false after the switch has answered "Unknown command"
+// twice, so it means "proven missing" rather than "not answered yet".
 struct UniFi {
-  bool asked, supported, adopted, gcm;
+  bool supported, adopted, gcm;
   char state[16], ctrl[30], uplink[20], informs[20];
 };
-UniFi unifi;
+UniFi unifi = { true };
 
 // What the switch says about itself in "health" - a build option of the switch
 // firmware (HEALTH), so the answer may be "Unknown command". All numbers of this
@@ -222,14 +224,14 @@ UniFi unifi;
 //   httpd left 0x0000 entry 00 stp 01 mvlan 0x0001
 enum { PH_LINK, PH_SFP, PH_RX, PH_TX, PH_STP, PH_CMD, PH_LLDP, PH_N };
 struct Health {
-  bool asked, supported;
+  bool supported;                 // false only after two "Unknown command" answers
   bool stackSeen;                 // "untouched" really was reported
   uint32_t up;                    // seconds since the switch booted
   uint8_t busy, busyMax;          // CPU load of the switch, %
   uint16_t untouched;             // stack headroom, bytes
   uint16_t phSlow[PH_N];          // times a phase ran past its slot
 };
-Health health;
+Health health = { true };
 
 // Per-port VLAN membership from "vlan show", which prints
 //   Port<TAB>PVID<TAB>Type<TAB>Filtering
@@ -267,9 +269,8 @@ uint8_t slowIdx = 0;
 // "unifi status" needs the UniFi agent and "health" needs the HEALTH build
 // option, and both answer "Unknown command" without them.
 static bool slowSkip(uint8_t idx) {
-  if (SLOW_PENDING[idx] == PEND_UNIFI)
-    return !unifiEnabled || (unifi.asked && !unifi.supported);
-  if (SLOW_PENDING[idx] == PEND_HEALTH) return health.asked && !health.supported;
+  if (SLOW_PENDING[idx] == PEND_UNIFI) return !unifiEnabled || !unifi.supported;
+  if (SLOW_PENDING[idx] == PEND_HEALTH) return !health.supported;
   // Nothing to ask about until the switch has reported its ports.
   if (SLOW_PENDING[idx] == PEND_PORTSHOW) return portCount == 0 || !portShowSupported;
   return false;
@@ -406,13 +407,44 @@ static void resetConsoleState() {
   sfpAwaitVendor = false;
 }
 
+// An optional CLI command is dropped from the rotation only after two
+// "Unknown command" answers in a row. The same answer also comes from a garbled
+// command, and the console is shared: anything typed by hand, or a character
+// left in the switch's line editor, turns "health" into "?health". Without the
+// second answer one glitch would silence the switch uptime or the port names
+// until the monitor is rebooted, which is a much worse failure than one wasted
+// query.
+enum : uint8_t { HIT_UNIFI = 1, HIT_HEALTH = 2, HIT_SHOW = 4 };
+uint8_t unknownHits = 0;
+
+static uint8_t hitBit(Pending p) {
+  return p == PEND_UNIFI ? HIT_UNIFI : p == PEND_HEALTH ? HIT_HEALTH : HIT_SHOW;
+}
+
+static void unknownAnswer(Pending p) {
+  uint8_t bit = hitBit(p);
+  if (unknownHits & bit) {              // the command really is missing
+    if (p == PEND_UNIFI)    unifi.supported = false;
+    if (p == PEND_HEALTH)   health.supported = false;
+    if (p == PEND_PORTSHOW) portShowSupported = false;
+  }
+  unknownHits |= bit;
+  infoAt = millis();
+  dirty = true;
+}
+
+// Any answer that proves the command exists starts the count over.
+static void knownAnswer(Pending p) { unknownHits &= (uint8_t)~hitBit(p); }
+
 static bool infoFresh() { return infoAt && millis() - infoAt <= INFO_FRESH_MS; }
 
 // Short UniFi state for the compact Home row.
 const char *unifiLabel() {
   if (!unifiEnabled) return "not asked";
+  // Proven missing is a property of the firmware, not of the link, so it outlives
+  // the freshness of the answer.
+  if (!unifi.supported) return "no CLI";
   if (!infoFresh()) return "--";
-  if (unifi.asked && !unifi.supported) return "no CLI";
   if (unifi.adopted) return unifi.gcm ? "adopted GCM" : "adopted";
   if (!strcmp(unifi.state, "on")) return "not adopted";
   if (unifi.state[0]) return unifi.state;
@@ -424,6 +456,8 @@ const char *unifiLabel() {
 void setUniFiQuery(bool on) {
   unifiEnabled = on;
   memset(&unifi, 0, sizeof(unifi));
+  unifi.supported = true;               // "no CLI" was a verdict about the last query
+  unknownHits &= (uint8_t)~HIT_UNIFI;
   slowIdx = 0;
   settingsStore.putUChar("unifi", unifiEnabled);
   dirty = true;
@@ -689,18 +723,8 @@ bool parseInfoLine(char *s) {
   if (isSentEcho(s)) return true;              // the console echoes typed chars
 
   if (strstr(s, "Unknown command")) {
-    if (pending == PEND_UNIFI) {
-      unifi.asked = true;
-      unifi.supported = false;
-      infoAt = millis();
-    }
-    if (pending == PEND_HEALTH) {
-      health.asked = true;
-      health.supported = false;
-      infoAt = millis();
-      dirty = true;
-    }
-    if (pending == PEND_PORTSHOW) portShowSupported = false;
+    if (pending == PEND_UNIFI || pending == PEND_HEALTH || pending == PEND_PORTSHOW)
+      unknownAnswer(pending);
     pending = PEND_NONE;
     return true;
   }
@@ -743,7 +767,8 @@ bool parseInfoLine(char *s) {
   if (pendingIs(PEND_UNIFI)) {
     if ((v = afterLabel(s, "UniFi agent:"))) {
       copyClean(unifi.state, sizeof(unifi.state), v, strlen(v));
-      unifi.asked = unifi.supported = true;
+      unifi.supported = true;
+      knownAnswer(PEND_UNIFI);
       unifi.adopted = unifi.gcm = false;
       unifi.ctrl[0] = unifi.uplink[0] = unifi.informs[0] = 0;
       infoAt = millis(); dirty = true;
@@ -815,6 +840,7 @@ bool parseInfoLine(char *s) {
     }
     if (known) {
       health.supported = true;      // the line proves the command exists
+      knownAnswer(PEND_HEALTH);
       infoAt = millis(); dirty = true;
       return true;
     }
@@ -832,6 +858,7 @@ bool parseInfoLine(char *s) {
     if ((v = afterLabel(s, "Logical Port:"))) {
       int n = atoi(v) - 1;
       portShowIdx = (n >= 0 && n < MAX_PORTS) ? (int8_t)n : -1;
+      knownAnswer(PEND_PORTSHOW);   // the line proves the command exists
       if (portShowIdx >= 0) {         // a port that is down prints no role
         portRole[portShowIdx] = 0;
         portPause[portShowIdx] = 0;
@@ -1540,12 +1567,12 @@ static void monitorUptime(char *b, size_t n) {
 }
 
 // ---------- the switch's own report, from "health" ----------
-// "no CLI" is used for all three when the switch answers "Unknown command", so
-// the difference between "this firmware has no health command" and "no answer
-// yet" stays visible.
+// "no CLI" is used for all three rows once the switch has answered "Unknown
+// command" twice, so the difference between "this firmware has no health
+// command" and "no answer yet" stays visible.
 static const char *healthVal(const char *plain) {
   static char b[40];
-  if (health.asked && !health.supported) snprintf(b, sizeof(b), "no CLI");
+  if (!health.supported) snprintf(b, sizeof(b), "no CLI");
   else if (!infoFresh()) snprintf(b, sizeof(b), "--");
   else snprintf(b, sizeof(b), "%s", plain);
   return b;
@@ -1580,12 +1607,12 @@ static void switchStack(char *b, size_t n) {
 // only paints 134 bytes of IDATA to measure the stack, so a few dozen bytes of
 // headroom there is the difference between a reboot and a hang.
 static uint16_t healthInk(uint32_t v, uint32_t warn, uint32_t bad) {
-  if (health.asked && !health.supported || !infoFresh()) return C_FG2;
+  if (!health.supported || !infoFresh()) return C_FG2;
   return v > bad ? C_BAD : v > warn ? C_AC : C_FG;
 }
 
 static uint16_t stackInk() {
-  if (health.asked && !health.supported || !infoFresh() || !health.stackSeen)
+  if (!health.supported || !infoFresh() || !health.stackSeen)
     return C_FG2;
   return health.untouched < 32 ? C_BAD : health.untouched < 64 ? C_AC : C_FG;
 }
@@ -1649,7 +1676,7 @@ void homeView() {
   // dashes for a question that is never asked.
   if (unifiEnabled) {
     uint16_t ufc = C_FG2;
-    if (infoFresh() && unifi.supported)
+    if (infoFresh() && unifi.supported && unifi.state[0])
       ufc = unifi.adopted ? C_S1G : C_S100;
     txt("UNIFI", 234, 185, F_TINY, C_FG2);
     txtFit(unifiLabel(), 234, 197, F_TINY, ufc, LEFT, 86);
@@ -1687,9 +1714,12 @@ void infoView() {
   sysField(16, 107, "IP ADDRESS", systemIp, 138, ink);
   sysField(16, 128, "MAC", systemMac, 138, ink);
 
+  // "no CLI" means this switch build has no health command (the HEALTH option of
+  // the firmware), which is not the same as "--": no answer is expected at all.
   char hv[40];
   if (health.up) switchUptime(hv, sizeof(hv)); else snprintf(hv, sizeof(hv), "--");
-  sysField(16, 149, "SWITCH UP", healthVal(hv), 138, ink);
+  uint16_t hInk = health.supported ? ink : C_FG2;
+  sysField(16, 149, "SWITCH UP", healthVal(hv), 138, hInk);
   switchLoad(hv, sizeof(hv));
   sysField(16, 170, "SWITCH CPU", healthVal(hv), 138, healthInk(health.busy, 60, 85));
   switchStack(hv, sizeof(hv));
@@ -2054,9 +2084,9 @@ void loop() {
   }
 
   // The info commands (hostname, ip, mac, version, unifi status) run one per
-  // slot. "unifi status" exists only in switch builds with the UniFi agent: the
-  // Settings toggle decides whether to ask, and an "Unknown command" answer stops
-  // that slot from then on.
+  // slot. "unifi status", "health" and "port <n> show" exist only in switch
+  // builds with those options: the Settings toggle decides whether to ask about
+  // UniFi, and two "Unknown command" answers stop that slot from then on.
   if (online && !blind && canSend && now - lastSlowPoll >= SLOW_POLL_MS) {
     uint8_t idx = slowIdx;
     if (slowSkip(idx)) idx = (idx + 1) % SLOW_N;
@@ -2068,8 +2098,9 @@ void loop() {
       snprintf(show, sizeof(show), "port %u show", (unsigned)(showPort + 1));
       cmd = show;
     }
-    if (SLOW_PENDING[idx] == PEND_UNIFI) unifi.asked = true;
-    if (SLOW_PENDING[idx] == PEND_HEALTH) health.asked = true;
+    // Nothing is remembered about whether the switch "has" a command: an answer
+    // that proves it (see knownAnswer) and an "Unknown command" that disproves it
+    // twice (see unknownAnswer) are the only things that change the rotation.
     sendCmd(cmd, SLOW_PENDING[idx]);
     if (SLOW_PENDING[idx] == PEND_PORTSHOW && portCount)
       showPort = (showPort + 1) % portCount;

@@ -1,5 +1,5 @@
 /*
-  RTLPlayground CYD monitor v16 - styled after the RTLPlayground web UI
+  RTLPlayground CYD monitor v17 - styled after the RTLPlayground web UI
   Board:  ESP32-2432S028 (CYD), 320x240 landscape
   Libs:   TFT_eSPI, XPT2046_Touchscreen. Fonts are in fonts.h
   Wiring: Switch TX -> CN1 IO27,  Switch RX <- CN1 IO22,  GND -> GND, 115200 8N1
@@ -32,6 +32,13 @@
   Two numbers are measured by the monitor, not by the switch, because the CLI
   has no source for them: how long the current link state of a port lasts, and
   how often that port went down since the monitor booted (flaps).
+
+  The "sfp" answer also carries the module's own fault word (SFF-8472 A2:110):
+  Rx loss of signal, Tx fault and Tx disabled. Those three explain an optical
+  port that stays down, so they are put in front of the module identity and tint
+  the tile border. DDM values here are the raw A2 words: a "~" marks a module
+  whose readings the switch would have to calibrate with constants that this CLI
+  does not print.
 */
 
 #include <Arduino.h>
@@ -149,9 +156,9 @@ uint8_t eventHead = 0, eventCount = 0;
 uint8_t eventScroll = 0;
 // DDM/DDOM values are the raw SFF-8472 A2 page words the "sfp" command prints:
 // temp (1/256 C, signed), Vcc (100 uV), bias (2 uA), Tx/Rx power (0.1 uW).
-struct SfpInfo { bool valid, ddm; char vendor[17]; char part[17]; char revision[5];
+struct SfpInfo { bool valid, ddm, intCal; char vendor[17]; char part[17]; char revision[5];
                  char mode[17]; int16_t temp16; uint16_t vcc, bias, txPwr, rxPwr;
-                 uint8_t rateCode, encoding, signal; };
+                 uint8_t rateCode, encoding, signal, state; };
 SfpInfo sfpInfo[MAX_PORTS];
 int8_t sfpPendingPort = -1;
 
@@ -419,9 +426,13 @@ void parseSfpLine(char *s) {
       sfpPendingPort = n - 1;
       // The periodic "sfp" answer re-reads the EEPROM, but the optical signal
       // state comes from the switch pin and is only announced when it changes.
+      // The module's own fault word describes a condition as well, so it must
+      // not be lost between EEPROM polls either.
       uint8_t keepSignal = sfpInfo[sfpPendingPort].signal;
+      uint8_t keepState = sfpInfo[sfpPendingPort].state;
       memset(&sfpInfo[sfpPendingPort], 0, sizeof(SfpInfo));
       sfpInfo[sfpPendingPort].signal = keepSignal;
+      sfpInfo[sfpPendingPort].state = keepState;
       sfpAwaitVendor = true;
       dirty = true;
     }
@@ -469,11 +480,18 @@ void parseSfpLine(char *s) {
 
   // DDM/DDOM readings. The CLI prints the raw A2 page words, so decoding is
   // done where they are shown. "Options" bit 0x40 says whether the module
-  // implements DDM at all, which is how DACs and cheap modules are detected.
+  // implements DDM at all, which is how DACs and cheap modules are detected;
+  // bit 0x20 says the words are already calibrated (SFF-8472 byte 92), and the
+  // switch never prints the calibration constants, so anything else can only be
+  // shown as an approximation.
   uint16_t raw;
   const char *ddm = afterLabel(s, "Options:");
   if (ddm) {
-    if (hexPair(ddm, raw)) { info.ddm = (raw & 0x40) != 0; dirty = true; }
+    if (hexPair(ddm, raw)) {
+      info.ddm = (raw & 0x40) != 0;
+      info.intCal = (raw & 0x20) != 0;
+      dirty = true;
+    }
     return;
   }
   if ((ddm = afterLabel(s, "Temp:")) && hexPair(ddm, raw)) {
@@ -490,6 +508,13 @@ void parseSfpLine(char *s) {
   }
   if ((ddm = afterLabel(s, "RX Power:")) && hexPair(ddm, raw)) {
     info.rxPwr = raw; dirty = true; return;
+  }
+  // "State and Faults" (SFF-8472 A2:110): bit 1 Rx loss of signal, bit 2 Tx
+  // fault, bit 7 transmitter disabled. These are the module's own words about
+  // why an optical link stays down, and the CLI only prints them when the
+  // module has DDM.
+  if ((ddm = afterLabel(s, "State:")) && hexPair(ddm, raw)) {
+    info.state = (uint8_t)raw; dirty = true; return;
   }
 
   char *moduleField = strstr(s, "Module:");
@@ -945,6 +970,8 @@ static double sfpDbm(uint16_t raw) {
 
 // Builds the module monitoring line and returns the colour it deserves: amber
 // for a warm module or a weak optical signal, red when something looks broken.
+// A "~" marks the values as raw A/D counts: the CLI does not print the module's
+// calibration constants, so only internally calibrated modules are exact here.
 static uint16_t sfpDdmLine(const SfpInfo &m, char *b, size_t n) {
   b[0] = 0;
   if (!m.ddm || !m.vcc) return C_FG2;
@@ -952,10 +979,18 @@ static uint16_t sfpDdmLine(const SfpInfo &m, char *b, size_t n) {
   double v = (double)m.vcc / 10000.0;
   double mA = (double)m.bias / 500.0;
   double tx = sfpDbm(m.txPwr), rx = sfpDbm(m.rxPwr);
-  snprintf(b, n, "DDM %.1fC  %.2fV  %.1fmA  TX %.1f  RX %.1f dBm", t, v, mA, tx, rx);
+  snprintf(b, n, "DDM%s %.1fC  %.2fV  %.1fmA  TX %.1f  RX %.1f dBm",
+           m.intCal ? "" : "~", t, v, mA, tx, rx);
   if (t >= 70.0 || rx <= -20.0) return C_BAD;
   if (t >= 60.0 || rx <= -14.0 || (m.txPwr && rx - tx < -12.0)) return C_S100;
   return C_FG2;
+}
+
+// Appends one alarm tag to a short alarm list.
+static void addAlarm(char *b, size_t n, const char *tag) {
+  char t[64];
+  snprintf(t, sizeof(t), "%s%s%s", b, b[0] ? " " : "", tag);
+  snprintf(b, n, "%s", t);
 }
 
 uint16_t speedColor(uint16_t m) {
@@ -963,6 +998,28 @@ uint16_t speedColor(uint16_t m) {
   if (m >= 2500) return C_S2G5;
   if (m >= 1000) return C_S1G;
   return C_S100;
+}
+
+// ---------- port media icons ----------
+// Small icons made of solid blocks only, because a tile is barely 32 px wide.
+// The two media are deliberately different silhouettes, otherwise they read as
+// the same wide rectangle: an RJ45 is drawn as its plug (body, the latch
+// sticking up, the gold contacts along the bottom edge), an SFP(+) cage as a
+// wide slot with rounded corners and the bail slot in the middle of its top
+// edge. A module shows as its own housing inside the cage, an empty cage stays
+// hollow.
+void iconRJ45(int cx, int top, uint16_t ink, uint16_t bg) {
+  panel(cx - 7, top + 3, 15, 10, 1, ink, bg, 1);        // plug body
+  rrect(cx - 3, top, 6, 3, 0, ink);                     // latch
+  for (int i = 0; i < 4; i++)                           // contacts, 3 px pitch
+    rrect(cx - 5 + i * 3, top + 10, 2, 1, 0, ink);
+}
+
+void iconSFP(int cx, int top, uint16_t ink, uint16_t bg, bool mod) {
+  uint16_t inner = mix(bg, ink, 30);
+  panel(cx - 10, top, 21, 12, 2, ink, mod ? inner : bg, 1);
+  rrect(cx - 1, top, 3, 1, 0, bg);          // the bail slot cut into the cage
+  if (mod) panel(cx - 7, top + 3, 15, 6, 1, ink, inner, 1);   // module housing
 }
 
 // ---------- port strip, same proportions as the web UI ----------
@@ -996,7 +1053,15 @@ void strip() {
     uint16_t fill = up ? mix(C_PANEL2, sc, 10) : dis ? mix(C_PANEL, C_PANEL2, 45) : C_PANEL2;
     uint16_t ink = dis ? mix(C_PANEL, C_FG2, 45) : C_FG2;
 
-    panel(x, y, w, 46, 6, up ? sc : C_BD, fill, up ? 2 : 1);
+    // An optical fault is more than "just another down port": the port is down
+    // either way, but only the module says whether the fiber or its own
+    // transmitter is the reason, so the tile border picks it out.
+    SfpInfo &m = sfpInfo[i];
+    bool alarm = p.sfp && !p.noSfp &&
+                 (m.signal == 2 || (m.ddm && (m.state & 0x86)));
+
+    panel(x, y, w, 46, 6, up ? sc : alarm ? mix(C_BD, C_BAD, 70) : C_BD, fill,
+          up ? 2 : alarm ? 2 : 1);
     if (dis)                                        // dashed border
       for (int k = 6; k < 40; k += 6) {
         if (k < w - 6) { rrect(x + k, y, 3, 1, 0, C_PANEL); rrect(x + k, y + 45, 3, 1, 0, C_PANEL); }
@@ -1009,15 +1074,10 @@ void strip() {
     txt(n, x + 3, y + 10, F_TINY, dis ? ink : C_FG, LEFT);
 
     uint16_t jc = up ? sc : mix(fill, C_FG2, dis ? 35 : 60);
-    if (p.sfp) {                                    // SFP+ cage: square opening with a top notch
-      panel(cx - 9, y + 12, 18, 14, 1, jc, fill, 2);
-      rrect(cx - 5, y + 15, 10, 7, 0, jc);          // dark optical/electrical receptacle
-      rrect(cx - 2, y + 12, 4, 3, 0, fill);         // cut-out in the cage; no RJ45-style latch
-    } else {                                        // RJ45 jack with its characteristic latch
-      rrect(cx - 4, y + 10, 8, 5, 1, jc);
-      rrect(cx - 9, y + 17, 19, 10, 2, jc);
-      rrect(cx - 7, y + 21, 15, 2, 0, fill);
-    }
+    // The icon sits between the port number and the speed label.
+    const int iconTop = y + 16;
+    if (p.sfp) iconSFP(cx, iconTop, jc, fill, !p.noSfp);
+    else       iconRJ45(cx, iconTop, jc, fill);
     const char *label = !p.seen ? "--" : dis ? "off" : !p.link ? "down" : p.speed;
     txt(label, cx, y + 34, F_TINY, up ? sc : ink, CENTER);
 
@@ -1328,12 +1388,16 @@ void homeView() {
   txt(systemIp, 234, 133, F_TINY, C_FG);
   txt("TEMP", 234, 154, F_TINY, C_FG2);
   txt(systemTemp, 234, 166, F_SM, C_FG);
-  // UniFi agent state; whether the switch is asked at all is a Settings option.
-  uint16_t ufc = C_FG2;
-  if (unifiEnabled && infoFresh() && unifi.supported)
-    ufc = unifi.adopted ? C_S1G : C_S100;
-  txt("UNIFI", 234, 185, F_TINY, C_FG2);
-  txtFit(unifiLabel(), 234, 197, F_TINY, ufc, LEFT, 86);
+  // UniFi agent state; asking about it at all is a Settings option, and when it
+  // is off the row is not drawn, so the device column does not show a row of
+  // dashes for a question that is never asked.
+  if (unifiEnabled) {
+    uint16_t ufc = C_FG2;
+    if (infoFresh() && unifi.supported)
+      ufc = unifi.adopted ? C_S1G : C_S100;
+    txt("UNIFI", 234, 185, F_TINY, C_FG2);
+    txtFit(unifiLabel(), 234, 197, F_TINY, ufc, LEFT, 86);
+  }
 }
 
 void firmwareMarquee(int x, int y, const char *version, const char *built) {
@@ -1455,13 +1519,22 @@ void sfpView(int i) {
   } else {
     snprintf(mod, sizeof(mod), "NO MODULE");
   }
-  // Loss of signal comes from the switch pin, not from the stat table, and it is
-  // an alarm, so it is put in front of the identity instead of replacing it.
-  if (p.sfp && !p.noSfp && m.signal == 2) {
-    char los[80];
-    snprintf(los, sizeof(los), "OPTICAL LOS  %s", mod);
-    snprintf(mod, sizeof(mod), "%s", los);
-    ink = C_BAD;
+  // Loss of signal is known twice: from the switch's LOS pin and from the
+  // module's own fault word. Only the module can say that its transmitter has
+  // failed or was switched off, which is exactly why an optical link refuses to
+  // come up, so the alarms go in front of the identity instead of replacing it.
+  if (p.sfp && !p.noSfp) {
+    char alarm[40];
+    alarm[0] = 0;
+    if (m.signal == 2 || (m.ddm && (m.state & 0x02))) addAlarm(alarm, sizeof(alarm), "OPTICAL LOS");
+    if (m.ddm && (m.state & 0x04)) addAlarm(alarm, sizeof(alarm), "TX FAULT");
+    if (m.ddm && (m.state & 0x80)) addAlarm(alarm, sizeof(alarm), "TX OFF");
+    if (alarm[0]) {
+      char full[120];
+      snprintf(full, sizeof(full), "%s  %s", alarm, mod);
+      snprintf(mod, sizeof(mod), "%s", full);
+      ink = C_BAD;
+    }
   }
 
   // The identity scrolls inside the space right of the divider.

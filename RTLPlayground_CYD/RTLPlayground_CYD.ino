@@ -1,5 +1,5 @@
 /*
-  RTLPlayground CYD monitor v19 - styled after the RTLPlayground web UI
+  RTLPlayground CYD monitor v20 - styled after the RTLPlayground web UI
   Board:  ESP32-2432S028 (CYD), 320x240 landscape
   Libs:   TFT_eSPI, XPT2046_Touchscreen. Fonts are in fonts.h
   Wiring: Switch TX -> CN1 IO27,  Switch RX <- CN1 IO22,  GND -> GND, 115200 8N1
@@ -57,6 +57,11 @@
   the tile border. DDM values here are the raw A2 words: a "~" marks a module
   whose readings the switch would have to calibrate with constants that this CLI
   does not print.
+
+  Two palettes are built in and picked in Settings: the dark theme of the
+  RTLPlayground web UI (same colours as its html/index.html), and the neutral
+  near-black of the current UniFi Network UI. A theme is only a row of colours;
+  no view has layout that depends on it.
 */
 
 #include <Arduino.h>
@@ -109,22 +114,51 @@ static const int NAV_H = 26;
 static const int CONTENT_BOTTOM = 210;
 static const int EVENT_CAP = 24;
 
-// ---------- RTLPlayground dark theme ----------
+// ---------- themes ----------
 // Rounded (not truncated) to RGB565, otherwise the dark greys turn greenish.
 #define RGB(r,g,b) (uint16_t)(((((r)*31+127)/255)<<11) | ((((g)*63+127)/255)<<5) | (((b)*31+127)/255))
-static const uint16_t C_BG    = RGB(14,17,22);
-static const uint16_t C_PANEL = RGB(22,27,34);
-static const uint16_t C_PANEL2= RGB(31,38,46);
-static const uint16_t C_BD    = RGB(44,51,60);
-static const uint16_t C_FG    = RGB(230,237,243);
-static const uint16_t C_FG2   = RGB(141,150,160);
-static const uint16_t C_AC    = RGB(76,142,247);
-static const uint16_t C_CY    = RGB(57,197,207);
-static const uint16_t C_BAD   = RGB(248,81,73);
-static const uint16_t C_S100  = RGB(210,153,34);
-static const uint16_t C_S1G   = RGB(63,185,80);
-static const uint16_t C_S2G5  = RGB(45,212,191);
-static const uint16_t C_S10G  = RGB(88,166,255);
+// Every view draws with the C_* names, so a theme is one row of this table:
+// applyTheme() copies it into `pal` and the next frame is redrawn. Nothing else
+// in the sketch picks a colour of its own.
+enum Theme : uint8_t { THEME_RTLPG, THEME_UNIFI, THEME_COUNT };
+
+struct Palette {
+  uint16_t bg, panel, panel2, bd, fg, fg2;   // surfaces and text
+  uint16_t ac, cy, bad;                      // accent, TX, faults
+  uint16_t s100, s1g, s2g5, s10g;            // link speeds
+  uint8_t tint;                              // how much of a speed colour a lit tile gets
+};
+
+static const Palette PALETTES[THEME_COUNT] = {
+  // The dark theme of the RTLPlayground web UI (html/index.html).
+  { RGB(14,17,22), RGB(22,27,34), RGB(31,38,46), RGB(44,51,60), RGB(230,237,243),
+    RGB(141,150,160), RGB(76,142,247), RGB(57,197,207), RGB(248,81,73),
+    RGB(210,153,34), RGB(63,185,80), RGB(45,212,191), RGB(88,166,255), 10 },
+  // UniFi Network as it looks today: neutral near-black, cards a half step
+  // lighter, hairline grid, and one soft sky blue doing all the accent work.
+  // Its charts add green, amber and purple, which is what the speed colours use.
+  { RGB(11,12,15), RGB(22,23,27), RGB(28,30,35), RGB(42,45,51), RGB(236,238,242),
+    RGB(140,146,156), RGB(79,163,227), RGB(34,199,232), RGB(240,68,56),
+    RGB(224,165,38), RGB(0,210,106), RGB(25,190,176), RGB(177,75,244), 12 },
+};
+
+const char *THEME_NAMES[THEME_COUNT] = { "RTLPG", "UniFi" };
+
+Palette pal = PALETTES[THEME_RTLPG];   // set from Preferences in setup()
+
+#define C_BG     pal.bg
+#define C_PANEL  pal.panel
+#define C_PANEL2 pal.panel2
+#define C_BD     pal.bd
+#define C_FG     pal.fg
+#define C_FG2    pal.fg2
+#define C_AC     pal.ac
+#define C_CY     pal.cy
+#define C_BAD    pal.bad
+#define C_S100   pal.s100
+#define C_S1G    pal.s1g
+#define C_S2G5   pal.s2g5
+#define C_S10G   pal.s10g
 
 // ---------- data ----------
 struct Port {
@@ -164,6 +198,7 @@ Preferences settingsStore;
 uint8_t brightnessLevel = 4;   // 1..5, default 100%
 uint8_t timeoutLevel = 0;      // OFF by default
 bool unifiEnabled = true;      // ask the switch about its UniFi agent
+uint8_t themeLevel = THEME_RTLPG;  // which palette is drawn with
 bool online = false, dirty = true, dimmed = false;
 
 int oy = 0;
@@ -464,6 +499,13 @@ const char *unifiLabel() {
   if (!strcmp(unifi.state, "on")) return "not adopted";
   if (unifi.state[0]) return unifi.state;
   return "--";
+}
+
+// The palette is a plain copy; the redraw happens through the same dirty flag as
+// everything else, so no view has to know that the theme changed.
+void applyTheme() {
+  pal = PALETTES[themeLevel];
+  dirty = true;
 }
 
 // Turning the query off must not leave the previous answer on screen, turning it
@@ -1300,7 +1342,7 @@ void strip() {
     bool up = online && p.link;
     bool dis = p.off || p.noSfp;
     uint16_t sc = speedColor(p.mbps);
-    uint16_t fill = up ? mix(C_PANEL2, sc, 10) : dis ? mix(C_PANEL, C_PANEL2, 45) : C_PANEL2;
+    uint16_t fill = up ? mix(C_PANEL2, sc, pal.tint) : dis ? mix(C_PANEL, C_PANEL2, 45) : C_PANEL2;
     uint16_t ink = dis ? mix(C_PANEL, C_FG2, 45) : C_FG2;
 
     // An optical fault is more than "just another down port": the port is down
@@ -1830,20 +1872,25 @@ void settingRow(int y, const char *label, const char *value) {
 void settingsView() {
   char value[20];
 
-  txt("DISPLAY", 20, 72, F_SM, C_AC);
+  txt("DISPLAY", 20, 66, F_SM, C_AC);
 
   snprintf(value, sizeof(value), "%u / 5", brightnessLevel + 1);
-  settingRow(100, "Brightness", value);
+  settingRow(88, "Brightness", value);
 
-  rrect(20, 124, 280, 1, 0, C_BD);
+  rrect(20, 108, 280, 1, 0, C_BD);
 
-  settingRow(146, "Screen off", SCREEN_TIMEOUT_LABELS[timeoutLevel]);
+  settingRow(120, "Screen off", SCREEN_TIMEOUT_LABELS[timeoutLevel]);
 
-  rrect(20, 170, 280, 1, 0, C_BD);
+  rrect(20, 140, 280, 1, 0, C_BD);
+
+  settingRow(152, "Theme", THEME_NAMES[themeLevel]);
+
+  // A separator before the one setting that is about the switch, not the display.
+  rrect(20, 176, 280, 1, 0, C_BD);
 
   // Switch firmware may be built with or without the UniFi agent, so asking the
   // switch about it is a setting. Nothing is ever written to the switch.
-  settingRow(190, "UniFi status", unifiEnabled ? "ON" : "OFF");
+  settingRow(188, "UniFi status", unifiEnabled ? "ON" : "OFF");
 }
 void sfpView(int i) {
   Port &p = port[i];
@@ -2032,18 +2079,23 @@ void handleTap(int x, int y) {
   }
 
   if (page == PAGE_SETTINGS) {
-    if (y >= 84 && y <= 118) {
+    if (y >= 76 && y <= 106) {
       if (x >= 205 && x < 242 && brightnessLevel > 0) brightnessLevel--;
       else if (x >= 278 && x <= 319 && brightnessLevel < 4) brightnessLevel++;
       analogWrite(BACKLIGHT_PIN, BRIGHTNESS_LEVELS[brightnessLevel]);
       settingsStore.putUChar("bright", brightnessLevel);
       dirty = true;
-    } else if (y >= 130 && y <= 164) {
+    } else if (y >= 108 && y <= 138) {
       if (x >= 205 && x < 242 && timeoutLevel > 0) timeoutLevel--;
       else if (x >= 278 && x <= 319 && timeoutLevel < 4) timeoutLevel++;
       settingsStore.putUChar("timeout", timeoutLevel);
       lastTouch = millis();
       dirty = true;
+    } else if (y >= 140 && y <= 170) {
+      if (x >= 205 && x < 242 && themeLevel > 0) themeLevel--;
+      else if (x >= 278 && x <= 319 && themeLevel < THEME_COUNT - 1) themeLevel++;
+      applyTheme();
+      settingsStore.putUChar("theme", themeLevel);
     } else if (y >= 176 && y <= 208) {
       if (x >= 205 && x < 242) setUniFiQuery(false);
       else if (x >= 278 && x <= 319) setUniFiQuery(true);
@@ -2086,6 +2138,11 @@ void setup() {
   touch.begin(touchSPI);
   touch.setRotation(1);
 
+  // The palette has to be known before the first pixel is put on the screen.
+  settingsStore.begin("cyd-display", false);
+  themeLevel = min((uint8_t)(THEME_COUNT - 1), settingsStore.getUChar("theme", THEME_RTLPG));
+  pal = PALETTES[themeLevel];
+
   tft.init();
   tft.setRotation(1);
   tft.invertDisplay(INVERT_COLORS);
@@ -2093,7 +2150,6 @@ void setup() {
   tft.setSwapBytes(true);
 
   pinMode(BACKLIGHT_PIN, OUTPUT);
-  settingsStore.begin("cyd-display", false);
   brightnessLevel = min((uint8_t)4, settingsStore.getUChar("bright", 4));
   timeoutLevel = min((uint8_t)4, settingsStore.getUChar("timeout", 0));
   unifiEnabled = settingsStore.getUChar("unifi", 1) != 0;
